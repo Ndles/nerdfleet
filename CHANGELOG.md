@@ -2,7 +2,7 @@
 
 All notable changes to `nerdfleet` are documented in this file.
 
-## [Unreleased]
+## [0.2.7] - 2026-11-30
 
 ### Added
 - Slurm cluster support: login-node relay watching `squeue` jobs and per-node agents via `srun --overlap`.
