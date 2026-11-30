@@ -10,7 +10,7 @@
 
 use super::core::{without_detail, Core};
 use crate::history::History;
-use crate::model::{AgentMsg, Alert, Frame, Hello, ViewerMsg};
+use crate::model::{AgentMsg, Alert, AlertThresholds, Frame, Hello, ViewerMsg};
 use crate::proto::{read_frame, write_frame, Wire, PROTOCOL_VERSION};
 use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -28,7 +28,7 @@ const SAVE_EVERY: Duration = Duration::from_secs(5 * 60);
 const TICK: Duration = Duration::from_secs(1);
 /// What the state file starts with, and the version of its layout.
 const STATE_MAGIC: u32 = 0x5453_464e; // "NFST"
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -77,30 +77,39 @@ fn frame(msg: &AgentMsg) -> Arc<Vec<u8>> {
 struct State {
     history: History,
     alerts: Vec<Alert>,
+    thresholds: AlertThresholds,
 }
 
 fn load_state(path: &Path) -> State {
-    let fresh = State { history: History::default(), alerts: Vec::new() };
+    let fresh = State { history: History::default(), alerts: Vec::new(), thresholds: AlertThresholds::default() };
     let Ok(bytes) = std::fs::read(path) else { return fresh };
     let mut input = bytes.as_slice();
     let parsed = (|| -> std::io::Result<State> {
-        if u32::get(&mut input)? != STATE_MAGIC || u32::get(&mut input)? != STATE_VERSION {
+        if u32::get(&mut input)? != STATE_MAGIC {
+            return Err(crate::proto::bad("not a state file"));
+        }
+        let version = u32::get(&mut input)?;
+        if version != 1 && version != STATE_VERSION {
             return Err(crate::proto::bad("not a state file of this version"));
         }
         // Read back with the protocol's limits: the file is ours, but it is
         // on disk, and a damaged one must not take the agent down.
-        Ok(State { history: History::get(&mut input)?, alerts: Vec::<Alert>::get(&mut input)? })
+        let history = History::get(&mut input)?;
+        let alerts = Vec::<Alert>::get(&mut input)?;
+        let thresholds = if version >= 2 { AlertThresholds::get(&mut input)? } else { AlertThresholds::default() };
+        Ok(State { history, alerts, thresholds })
     })();
     parsed.unwrap_or(fresh)
 }
 
-fn save_state(path: &Path, history: &History, alerts: &[Alert]) -> std::io::Result<()> {
+fn save_state(path: &Path, history: &History, alerts: &[Alert], thresholds: AlertThresholds) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut buf = Vec::new();
     STATE_MAGIC.put(&mut buf);
     STATE_VERSION.put(&mut buf);
     history.put(&mut buf);
     alerts.to_vec().put(&mut buf);
+    thresholds.put(&mut buf);
     let dir = crate::paths::private_dir(path.parent().unwrap_or(Path::new(".")))
         .map_err(|e| std::io::Error::other(e.to_string()))?;
     let tmp = dir.join(".agent-state.tmp");
@@ -118,7 +127,7 @@ struct Client {
     alive: Arc<AtomicBool>,
 }
 
-fn accept(stream: UnixStream) -> Option<Client> {
+fn accept(stream: UnixStream, cfg_tx: mpsc::Sender<AlertThresholds>) -> Option<Client> {
     if peer_uid(&stream) != Some(uid()) {
         return None;
     }
@@ -145,6 +154,9 @@ fn accept(stream: UnixStream) -> Option<Client> {
             while let Ok(Some(f)) = read_frame::<_, Frame<ViewerMsg>>(&mut reader) {
                 match f.msg {
                     ViewerMsg::Subscribe { detail: d, .. } => detail.store(d, Ordering::SeqCst),
+                    ViewerMsg::Configure(t) => {
+                        let _ = cfg_tx.send(t);
+                    }
                     ViewerMsg::Bye => break,
                 }
             }
@@ -186,11 +198,13 @@ pub fn run() -> anyhow::Result<()> {
     let state_file = state_path();
     let state = load_state(&state_file);
     let mut core = Core::new(state.history, state.alerts);
+    core.alerts.set_thresholds(state.thresholds);
 
     let (new_tx, new_rx) = mpsc::channel::<Client>();
+    let (cfg_tx, cfg_rx) = mpsc::channel::<AlertThresholds>();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            if let Some(c) = accept(stream) {
+            if let Some(c) = accept(stream, cfg_tx.clone()) {
                 if new_tx.send(c).is_err() {
                     break;
                 }
@@ -219,6 +233,9 @@ pub fn run() -> anyhow::Result<()> {
             if intro.iter().all(|m| c.tx.try_send(frame(m)).is_ok()) {
                 clients.push(c);
             }
+        }
+        while let Ok(t) = cfg_rx.try_recv() {
+            core.alerts.set_thresholds(t);
         }
         let detail = clients.iter().any(|c| c.detail.load(Ordering::SeqCst));
         if detail && !core.detailed() {
@@ -249,7 +266,7 @@ pub fn run() -> anyhow::Result<()> {
         if saved.elapsed() >= SAVE_EVERY {
             saved = Instant::now();
             let log: Vec<Alert> = core.alerts.log.iter().cloned().collect();
-            if let Err(e) = save_state(&state_file, &core.history, &log) {
+            if let Err(e) = save_state(&state_file, &core.history, &log, core.alerts.thresholds()) {
                 eprintln!("nerdfleet agent: cannot save state: {e}");
             }
         }
@@ -264,7 +281,7 @@ pub fn run() -> anyhow::Result<()> {
         }
     }
     let log: Vec<Alert> = core.alerts.log.iter().cloned().collect();
-    let saved = save_state(&state_file, &core.history, &log);
+    let saved = save_state(&state_file, &core.history, &log, core.alerts.thresholds());
     let _ = std::fs::remove_file(&sock);
     saved?;
     Ok(())
@@ -347,11 +364,25 @@ mod tests {
             subject: "/".into(),
             message: "full".into(),
         }];
-        save_state(&path, &h, &alerts).unwrap();
+        let custom = AlertThresholds { disk_full_pct: 80, stall_s: 300, ..Default::default() };
+        save_state(&path, &h, &alerts, custom).unwrap();
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         let back = load_state(&path);
         assert_eq!(back.history, h);
+        assert_eq!(back.thresholds, custom);
+
+        // A v1 state file (without thresholds) still loads its history & alerts cleanly.
+        let mut v1 = Vec::new();
+        STATE_MAGIC.put(&mut v1);
+        1u32.put(&mut v1);
+        h.put(&mut v1);
+        alerts.put(&mut v1);
+        std::fs::write(&path, &v1).unwrap();
+        let back_v1 = load_state(&path);
+        assert_eq!(back_v1.history, h);
+        assert_eq!(back_v1.alerts, alerts);
+        assert_eq!(back_v1.thresholds, AlertThresholds::default());
         assert_eq!(back.alerts, alerts);
         std::fs::write(&path, b"garbage").unwrap();
         let fresh = load_state(&path);

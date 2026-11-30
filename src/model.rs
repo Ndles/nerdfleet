@@ -45,6 +45,91 @@ pub enum AgentMsg {
     /// Training runs and queues the host's run cards describe (docs/runcards.md),
     /// after each workload update.
     Runs(Runs),
+    /// From a cluster's relay: the user's jobs, after each look at the
+    /// queue.
+    Jobs(Vec<Job>),
+    /// From a cluster's relay: an agent started on a node of a job. Frames
+    /// routed `[slot]` come from it from now on.
+    Node(NodeInfo),
+    /// From a cluster's relay: the agent in this slot has ended.
+    NodeGone(u16),
+}
+
+/// A Slurm job of the user's, as `squeue` lists it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Job {
+    /// The job id, `123`, or `123_4` for an array task.
+    pub id: String,
+    pub name: String,
+    /// `RUNNING`, `PENDING`, `COMPLETING`, ...
+    pub state: String,
+    pub partition: String,
+    /// Nodes allocated, or asked for while pending.
+    pub node_count: u32,
+    /// The nodes it runs on, expanded (`node[01-02]` is two).
+    pub nodes: Vec<String>,
+    /// Seconds it has run.
+    pub elapsed_s: u64,
+    /// Its time limit in seconds; 0 when there is none.
+    pub limit_s: u64,
+    /// Why it waits, while pending: `Priority`, `Resources`, ...
+    pub reason: String,
+    /// The GPUs and other resources it asked for per node, as Slurm
+    /// writes them: `gres/gpu:4`.
+    pub tres: String,
+}
+
+impl Job {
+    pub fn running(&self) -> bool {
+        self.state == "RUNNING"
+    }
+}
+
+/// Node agents a cluster's relay runs at once.
+pub const RELAY_MAX_NODES: usize = 16;
+
+/// An agent a cluster's relay started on one node of a job.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeInfo {
+    /// The route its frames carry.
+    pub slot: u16,
+    pub job: String,
+    pub node: String,
+}
+
+/// Configurable alert thresholds sent from the viewer's config to agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlertThresholds {
+    /// Seconds a training run's GPUs may idle before it counts as stalled.
+    pub stall_s: u32,
+    /// Disk fullness percentage at which DiskFull fires (re-arms 5 points below).
+    pub disk_full_pct: u8,
+    /// GPU memory fullness percentage at which GpuMemoryFull fires (re-arms 5 points below).
+    pub gpu_mem_full_pct: u8,
+    /// Seconds GPU memory must remain full before firing.
+    pub gpu_mem_s: u32,
+    /// Seconds a GPU must remain throttled before firing.
+    pub throttle_s: u32,
+}
+
+impl Default for AlertThresholds {
+    fn default() -> Self {
+        Self { stall_s: 10 * 60, disk_full_pct: 90, gpu_mem_full_pct: 95, gpu_mem_s: 2 * 60, throttle_s: 5 * 60 }
+    }
+}
+
+impl AlertThresholds {
+    /// Clamps every field into a sane range, in case an untrusted peer or
+    /// malformed message sends an extreme value.
+    pub fn clamped(self) -> Self {
+        Self {
+            stall_s: self.stall_s.clamp(30, 86_400),
+            disk_full_pct: self.disk_full_pct.clamp(50, 99),
+            gpu_mem_full_pct: self.gpu_mem_full_pct.clamp(50, 99),
+            gpu_mem_s: self.gpu_mem_s.clamp(10, 3_600),
+            throttle_s: self.throttle_s.clamp(10, 3_600),
+        }
+    }
 }
 
 /// From the viewer to an agent.
@@ -58,6 +143,8 @@ pub enum ViewerMsg {
         detail: bool,
     },
     Bye,
+    /// Alert thresholds from the viewer's config.
+    Configure(AlertThresholds),
 }
 
 pub const MIN_INTERVAL_MS: u32 = 250;
@@ -244,6 +331,8 @@ pub enum AlertKind {
     RunEnded,
     /// A run's process is gone before its last step, without saying why.
     RunDied,
+    /// A Slurm job left the queue: completed, failed, timed out, ...
+    JobEnded,
 }
 
 impl AlertKind {
@@ -260,6 +349,7 @@ impl AlertKind {
             AlertKind::RunStalled => "run stalled",
             AlertKind::RunEnded => "run ended",
             AlertKind::RunDied => "run died",
+            AlertKind::JobEnded => "job ended",
         }
     }
 }
@@ -479,6 +569,18 @@ impl Wire for AgentMsg {
                 out.push(8);
                 r.put(out);
             }
+            AgentMsg::Jobs(j) => {
+                out.push(9);
+                j.put(out);
+            }
+            AgentMsg::Node(n) => {
+                out.push(10);
+                n.put(out);
+            }
+            AgentMsg::NodeGone(slot) => {
+                out.push(11);
+                slot.put(out);
+            }
         }
     }
     fn get(input: &mut &[u8]) -> io::Result<Self> {
@@ -492,8 +594,31 @@ impl Wire for AgentMsg {
             6 => AgentMsg::Alerts(Wire::get(input)?),
             7 => AgentMsg::OldResident(Wire::get(input)?),
             8 => AgentMsg::Runs(Wire::get(input)?),
+            9 => AgentMsg::Jobs(Wire::get(input)?),
+            10 => AgentMsg::Node(Wire::get(input)?),
+            11 => AgentMsg::NodeGone(Wire::get(input)?),
             _ => return Err(bad("unknown agent message")),
         })
+    }
+}
+
+impl Wire for AlertThresholds {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.stall_s.put(out);
+        self.disk_full_pct.put(out);
+        self.gpu_mem_full_pct.put(out);
+        self.gpu_mem_s.put(out);
+        self.throttle_s.put(out);
+    }
+    fn get(input: &mut &[u8]) -> io::Result<Self> {
+        Ok(AlertThresholds {
+            stall_s: Wire::get(input)?,
+            disk_full_pct: Wire::get(input)?,
+            gpu_mem_full_pct: Wire::get(input)?,
+            gpu_mem_s: Wire::get(input)?,
+            throttle_s: Wire::get(input)?,
+        }
+        .clamped())
     }
 }
 
@@ -506,12 +631,17 @@ impl Wire for ViewerMsg {
                 detail.put(out);
             }
             ViewerMsg::Bye => out.push(1),
+            ViewerMsg::Configure(t) => {
+                out.push(2);
+                t.put(out);
+            }
         }
     }
     fn get(input: &mut &[u8]) -> io::Result<Self> {
         Ok(match u8::get(input)? {
             0 => ViewerMsg::Subscribe { interval_ms: Wire::get(input)?, detail: Wire::get(input)? },
             1 => ViewerMsg::Bye,
+            2 => ViewerMsg::Configure(Wire::get(input)?),
             _ => return Err(bad("unknown viewer message")),
         })
     }
@@ -541,6 +671,8 @@ wire_struct!(Disk { total, used });
 wire_struct!(Io { read, write });
 wire_struct!(Gpu { power, util, mem_used, shared_used, temp_c, power_w, clock_mhz, throttled });
 wire_struct!(Alert { id, time_ms, kind, subject, message });
+wire_struct!(Job { id, name, state, partition, node_count, nodes, elapsed_s, limit_s, reason, tres });
+wire_struct!(NodeInfo { slot, job, node });
 
 impl Wire for AlertKind {
     fn put(&self, out: &mut Vec<u8>) {
@@ -556,6 +688,7 @@ impl Wire for AlertKind {
             AlertKind::RunStalled => 8,
             AlertKind::RunEnded => 9,
             AlertKind::RunDied => 10,
+            AlertKind::JobEnded => 11,
         });
     }
     fn get(input: &mut &[u8]) -> io::Result<Self> {
@@ -571,6 +704,7 @@ impl Wire for AlertKind {
             8 => AlertKind::RunStalled,
             9 => AlertKind::RunEnded,
             10 => AlertKind::RunDied,
+            11 => AlertKind::JobEnded,
             _ => return Err(bad("unknown alert kind")),
         })
     }

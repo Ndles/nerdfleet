@@ -25,6 +25,9 @@ pub fn config_dir() -> PathBuf {
 }
 
 pub fn config_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("NERDFLEET_CONFIG").filter(|p| !p.is_empty()) {
+        return PathBuf::from(p);
+    }
     config_dir().join("config.toml")
 }
 

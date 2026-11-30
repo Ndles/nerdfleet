@@ -14,7 +14,7 @@
 //! it writes is its own: saved state, and alerts waiting for the hook.
 
 #[cfg(target_os = "linux")]
-mod alerts;
+pub(crate) mod alerts;
 #[cfg(target_os = "linux")]
 mod core;
 #[cfg(target_os = "linux")]
@@ -26,9 +26,13 @@ mod notify;
 #[cfg(target_os = "linux")]
 mod procs;
 #[cfg(target_os = "linux")]
+mod relay;
+#[cfg(target_os = "linux")]
 pub mod resident;
 #[cfg(target_os = "linux")]
 mod runs;
+#[cfg(target_os = "linux")]
+mod slurm;
 #[cfg(target_os = "linux")]
 mod workload;
 
@@ -96,6 +100,18 @@ pub fn run_resident() -> anyhow::Result<()> {
 #[cfg(target_os = "linux")]
 pub fn run_resident() -> anyhow::Result<()> {
     resident::run()
+}
+
+/// `agent --relay NAME HASH`: a Slurm cluster's login node, relaying for
+/// agents on the nodes of the user's jobs; see `relay`.
+#[cfg(target_os = "linux")]
+pub fn run_relay(name: &str, hash: &str) -> anyhow::Result<()> {
+    relay::run(name, hash)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn run_relay(_: &str, _: &str) -> anyhow::Result<()> {
+    anyhow::bail!("the cluster relay does not support {} yet", std::env::consts::OS)
 }
 
 /// The variable the hook's unit names the host by, as the config does.
@@ -172,6 +188,10 @@ pub fn run_stdio() -> anyhow::Result<()> {
                     core.work_now();
                 }
                 detail = d;
+                continue;
+            }
+            Ok(ViewerMsg::Configure(t)) => {
+                core.alerts.set_thresholds(t);
                 continue;
             }
             Ok(ViewerMsg::Bye) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),

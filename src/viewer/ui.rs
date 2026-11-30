@@ -154,7 +154,16 @@ impl Ui<'_> {
         if let Some(inv) = &host.inventory {
             block = block.title(
                 Line::from(Span::styled(
-                    format!(" {} · {} threads{} ", inv.os, inv.threads, if host.resident { " · resident" } else { "" }),
+                    if host.cluster {
+                        format!(" Slurm · login {} ", inv.hostname)
+                    } else {
+                        format!(
+                            " {} · {} threads{} ",
+                            inv.os,
+                            inv.threads,
+                            if host.resident { " · resident" } else { "" }
+                        )
+                    },
                     Style::default().fg(t.dim),
                 ))
                 .right_aligned(),
@@ -235,6 +244,9 @@ fn card_lines<'a>(t: &Theme, host: &'a HostView, width: u16) -> Vec<Line<'a>> {
     let bar_w = iw.saturating_sub(LABEL + TAIL + 1).max(4);
     let mut lines = Vec::new();
     let label = |s: &str| Span::styled(format!("{s:<LABEL$}"), Style::default().fg(t.dim));
+    if host.cluster {
+        lines.extend(cluster_card_lines(t, host, iw));
+    }
 
     if let (Some(inv), Some(s)) = (&host.inventory, &host.sample) {
         // CPU, with a sparkline of the last minutes in the tail.
@@ -345,6 +357,106 @@ fn card_lines<'a>(t: &Theme, host: &'a HostView, width: u16) -> Vec<Line<'a>> {
     }
     if let Some(p) = host.problems.last() {
         lines.push(Line::from(Span::styled(fit(&format!("! {p}"), iw), Style::default().fg(t.yellow))));
+    }
+    lines
+}
+
+/// Jobs a cluster's card lists, and nodes under each running one.
+const CARD_JOBS: usize = 4;
+const CARD_NODES: usize = 2;
+
+/// A job's state as a color: running is the accent, waiting yellow,
+/// anything else dim.
+pub fn job_color(t: &Theme, state: &str) -> Color {
+    match state {
+        "RUNNING" => t.accent,
+        "PENDING" | "CONFIGURING" | "REQUEUED" | "RESIZING" => t.yellow,
+        "FAILED" | "TIMEOUT" | "OUT_OF_MEMORY" | "NODE_FAIL" | "BOOT_FAIL" => t.red,
+        _ => t.dim,
+    }
+}
+
+/// A job in one line: state mark, id, name, and how it stands.
+pub fn job_line<'a>(t: &Theme, j: &crate::model::Job, iw: usize) -> Line<'a> {
+    let mark = if j.running() { "●" } else { "○" };
+    let head = format!("{mark} {} ", j.id);
+    let detail = format!("  {}", job_detail(j));
+    let name_w = iw.saturating_sub(head.chars().count() + detail.chars().count()).max(4);
+    Line::from(vec![
+        Span::styled(head, Style::default().fg(job_color(t, &j.state))),
+        Span::styled(fit(&j.name, name_w), Style::default().fg(t.fg)),
+        Span::styled(fit(&detail, iw.saturating_sub(name_w + j.id.len() + 3)), Style::default().fg(t.dim)),
+    ])
+}
+
+/// A node's load in a few words, from its agent: `CPU 34% · MEM 52% · GPU 87% 61/80G`.
+pub fn node_summary(v: &HostView) -> String {
+    let (Some(inv), Some(s)) = (&v.inventory, &v.sample) else {
+        return match &v.problems.last() {
+            Some(p) => p.to_string(),
+            None => "starting…".into(),
+        };
+    };
+    let mem = s.mem.total.saturating_sub(s.mem.available) as f32 * 100.0 / s.mem.total.max(1) as f32;
+    let mut parts = vec![format!("CPU {:.0}%", s.cpu.busy * 100.0), format!("MEM {mem:.0}%")];
+    let utils: Vec<u8> = s.gpus.iter().filter_map(|g| g.util).collect();
+    // A GPU the job cannot see (another job's) reports nothing: left out.
+    let seen = s.gpus.iter().any(|g| g.util.is_some() || g.mem_used.is_some() || g.shared_used.is_some());
+    if seen {
+        let used: u64 = inv
+            .gpus
+            .iter()
+            .zip(&s.gpus)
+            .map(|(i, g)| if i.unified { g.shared_used } else { g.mem_used }.unwrap_or(0))
+            .sum();
+        let total: u64 =
+            inv.gpus.iter().map(|i| if i.unified { i.shared_total } else { i.mem_total }.unwrap_or(0)).sum();
+        let mem = if total == 0 { String::new() } else { format!(" {}/{}", gib(used), gib(total)) };
+        let busy = if utils.is_empty() {
+            String::new()
+        } else {
+            format!(" {:.0}%", utils.iter().map(|&u| u as f32).sum::<f32>() / utils.len() as f32)
+        };
+        let count = if s.gpus.len() == 1 { "GPU".to_string() } else { format!("{} GPUs", s.gpus.len()) };
+        parts.push(format!("{count}{busy}{mem}"));
+    }
+    parts.join(" · ")
+}
+
+/// A cluster's card: its jobs, newest state first, and under each running
+/// one the load of its first nodes.
+fn cluster_card_lines<'a>(t: &Theme, host: &'a HostView, iw: usize) -> Vec<Line<'a>> {
+    let mut lines = Vec::new();
+    if host.jobs.is_empty() {
+        if host.live() {
+            lines.push(Line::from(Span::styled("no jobs in the queue", Style::default().fg(t.dim))));
+        }
+        return lines;
+    }
+    let running = host.jobs.iter().filter(|j| j.running()).count();
+    let waiting = host.jobs.len() - running;
+    lines.push(Line::from(Span::styled(format!("{running} running · {waiting} waiting"), Style::default().fg(t.dim))));
+    for j in host.jobs.iter().take(CARD_JOBS) {
+        lines.push(job_line(t, j, iw));
+        if !j.running() {
+            continue;
+        }
+        let nodes: Vec<_> = host.nodes.iter().filter(|n| n.info.job == j.id).collect();
+        for n in nodes.iter().take(CARD_NODES) {
+            let text = format!("    {}  {}", n.info.node, node_summary(&n.view));
+            lines.push(Line::from(Span::styled(fit(&text, iw), Style::default().fg(t.fg))));
+        }
+        let more = j.nodes.len().saturating_sub(CARD_NODES.min(nodes.len()));
+        if more > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("    +{more} more nodes · Enter for all"),
+                Style::default().fg(t.dim),
+            )));
+        }
+    }
+    if host.jobs.len() > CARD_JOBS {
+        let more = format!("+{} more jobs · Enter for all", host.jobs.len() - CARD_JOBS);
+        lines.push(Line::from(Span::styled(more, Style::default().fg(t.dim))));
     }
     lines
 }
@@ -494,6 +606,35 @@ pub fn kind_color(t: &Theme, k: Kind) -> Color {
 }
 
 /// `12s`, `4m`, `3h`, `2d`: the largest unit that fits.
+/// What a job asked for per node, shorter: `gres/gpu:a100:4` is `gpu:a100:4`.
+pub fn job_tres(tres: &str) -> String {
+    tres.split(',')
+        .filter(|t| !t.is_empty() && *t != "N/A" && *t != "(null)")
+        .map(|t| t.trim_start_matches("gres/").trim_start_matches("gres:").trim_start_matches("tres-per-node="))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// A job in a line, after its name: where it runs or why it waits, its
+/// size, and its time.
+pub fn job_detail(j: &crate::model::Job) -> String {
+    let mut parts = Vec::new();
+    let nodes = if j.node_count == 1 { "1 node".to_string() } else { format!("{} nodes", j.node_count) };
+    parts.push(nodes);
+    let tres = job_tres(&j.tres);
+    if !tres.is_empty() {
+        parts.push(tres);
+    }
+    if j.running() {
+        let time =
+            if j.limit_s > 0 { format!("{} of {}", span(j.elapsed_s), span(j.limit_s)) } else { span(j.elapsed_s) };
+        parts.push(time);
+    } else if !j.reason.is_empty() {
+        parts.push(j.reason.clone());
+    }
+    parts.join(" · ")
+}
+
 pub fn span(secs: u64) -> String {
     match secs {
         0..60 => format!("{secs}s"),

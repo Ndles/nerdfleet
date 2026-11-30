@@ -1078,7 +1078,12 @@ impl HostUi<'_> {
         if h.alerts.is_empty() {
             if !h.resident {
                 lines.push(self.rule("ALERTS", Vec::new(), width));
-                for l in wrap("alerts and history from before this viewer connected need the resident agent: nerdfleet resident enable", width) {
+                let hint = if h.in_cluster {
+                    "alerts from this node show here while its job runs"
+                } else {
+                    "alerts and history from before this viewer connected need the resident agent: nerdfleet resident enable"
+                };
+                for l in wrap(hint, width) {
                     lines.push(Line::from(Span::styled(l, dim)));
                 }
                 lines.push(Line::from(""));
@@ -1367,7 +1372,7 @@ mod tests {
         use ratatui::buffer::Buffer;
         use ratatui::layout::Rect;
 
-        let mut v = HostView::new(&Host { name: "host-a".into(), access: Access::Local });
+        let mut v = HostView::new(&Host { name: "host-a".into(), access: Access::Local, slurm: false });
         let nvidia = GpuInfo {
             vendor: Vendor::Nvidia,
             name: "NVIDIA RTX PRO 4500 Blackwell".into(),
@@ -1518,7 +1523,7 @@ mod bar_tests {
     #[test]
     fn the_keys_never_cover_what_a_down_host_does_next() {
         let theme = nerdmux::embed::Theme::default();
-        let mut host = HostView::new(&Host { name: "host-a".into(), access: Access::Local });
+        let mut host = HostView::new(&Host { name: "host-a".into(), access: Access::Local, slurm: false });
         host.set_state(State::Down("connection timed out".into(), Retry::GaveUp));
         for width in [80, 99, 115, 133, 160, 200] {
             let area = Rect::new(0, 0, width, 20);
@@ -1542,7 +1547,7 @@ mod select_tests {
     use ratatui::layout::Rect;
 
     fn busy_host() -> HostView {
-        let mut v = HostView::new(&Host { name: "host-a".into(), access: Access::Local });
+        let mut v = HostView::new(&Host { name: "host-a".into(), access: Access::Local, slurm: false });
         v.apply(AgentMsg::Inventory(Inventory {
             hostname: "host-a".into(),
             threads: 32,

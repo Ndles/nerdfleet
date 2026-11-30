@@ -1,6 +1,7 @@
 //! The viewer: the TUI you look at.
 
 mod app;
+mod cluster;
 mod host;
 mod pick;
 mod shell;
@@ -30,12 +31,34 @@ pub use pick::pick;
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Overview,
-    /// One host up close, with a line of one of its lists selected.
+    /// One host up close, with a line of one of its lists selected; or,
+    /// with `node`, one node of a cluster, by its slot.
     Host {
         host: usize,
         window: usize,
         sel: host::Sel,
+        node: Option<u16>,
     },
+    /// A cluster up close: its jobs and their nodes, one selected by slot.
+    Cluster {
+        host: usize,
+        sel: Option<u16>,
+    },
+}
+
+/// What a `Mode::Host` shows: the host, or one of a cluster's nodes.
+fn shown_view(hosts: &[HostView], host: usize, node: Option<u16>) -> Option<&HostView> {
+    match node {
+        None => hosts.get(host),
+        Some(slot) => hosts.get(host)?.nodes.iter().find(|n| n.info.slot == slot).map(|n| &n.view),
+    }
+}
+
+fn shown_mut(hosts: &mut [HostView], host: usize, node: Option<u16>) -> Option<&mut HostView> {
+    match node {
+        None => hosts.get_mut(host),
+        Some(slot) => hosts.get_mut(host)?.nodes.iter_mut().find(|n| n.info.slot == slot).map(|n| &mut n.view),
+    }
 }
 
 /// The terminal on screen, and how it shares the screen with the dashboard.
@@ -231,7 +254,13 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
     let mut theme_changed = theme_mtime();
     let mut theme_checked = Instant::now();
     let control_dir = crate::paths::private_dir(&crate::paths::runtime_dir().join("ssh"))?;
-    let shared = Arc::new(Shared::new(Agents::load()?, control_dir.clone(), config.interval_ms, config.hosts.len()));
+    let shared = Arc::new(Shared::new(
+        Agents::load()?,
+        control_dir.clone(),
+        config.interval_ms,
+        config.alerts,
+        config.hosts.len(),
+    ));
 
     let (tx, rx) = mpsc::channel();
     for (i, host) in config.hosts.iter().enumerate() {
@@ -342,7 +371,12 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
                             let up = m.kind == MouseEventKind::ScrollUp;
                             let width = layout(area, panes).0.map_or(area.width, |d| d.width);
                             match &mut mode {
-                                Mode::Host { host, sel, .. } => sel.step(&hosts[*host], !up),
+                                Mode::Host { host, sel, node, .. } => {
+                                    if let Some(h) = shown_view(&hosts, *host, *node) {
+                                        sel.step(h, !up)
+                                    }
+                                }
+                                Mode::Cluster { host, sel } => *sel = cluster::step(&hosts[*host], *sel, !up),
                                 Mode::Overview => {
                                     let cols = cols(width, hosts.len());
                                     if up {
@@ -378,7 +412,7 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
                         break 'main Ok(());
                     }
                     let in_view = match mode {
-                        Mode::Host { host, .. } => host,
+                        Mode::Host { host, .. } | Mode::Cluster { host, .. } => host,
                         Mode::Overview => selected,
                     };
                     // `s`: the terminal of the host in view (the selected
@@ -404,7 +438,7 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
                             }
                         }
                         panes = next;
-                        show_host(&mut mode, &shared, in_view);
+                        show_host(&mut mode, &shared, &hosts, in_view);
                         continue;
                     }
                     // `n`: nerdscope on the host's run (the selected workload's, else
@@ -412,7 +446,9 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
                     // nerdmux, so it keeps running when the terminal goes.
                     if k.code == KeyCode::Char('n') && k.modifiers.is_empty() && !hosts.is_empty() {
                         let run = match mode {
-                            Mode::Host { host, sel, .. } if host == in_view => sel.run_to_open(&hosts[host]),
+                            Mode::Host { host, sel, node: None, .. } if host == in_view => {
+                                sel.run_to_open(&hosts[host])
+                            }
                             _ => hosts[in_view].focus_run(None),
                         };
                         let Some(run) = run.cloned() else { continue };
@@ -436,7 +472,7 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
                             }
                         }
                         panes = next;
-                        show_host(&mut mode, &shared, in_view);
+                        show_host(&mut mode, &shared, &hosts, in_view);
                         continue;
                     }
                     // Ctrl+]: the keys back to the terminal beside.
@@ -460,14 +496,54 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
                         }
                         continue;
                     }
-                    if let Mode::Host { host, window, mut sel } = mode {
+                    if let Mode::Cluster { host, mut sel } = mode {
                         let h = &mut hosts[host];
+                        match k.code {
+                            KeyCode::Esc | KeyCode::Backspace | KeyCode::Left => {
+                                mode = Mode::Overview;
+                                continue;
+                            }
+                            KeyCode::Up => sel = cluster::step(h, sel, false),
+                            KeyCode::Down => sel = cluster::step(h, sel, true),
+                            KeyCode::Enter | KeyCode::Right => {
+                                let slot = cluster::resolve(h, sel);
+                                if let Some(n) = slot.and_then(|s| h.nodes.iter().find(|n| n.info.slot == s)) {
+                                    let slot = n.info.slot;
+                                    shared.set_node_detail(host, slot, true);
+                                    let sel = host::Sel::new(&n.view);
+                                    mode = Mode::Host { host, window: 0, sel, node: Some(slot) };
+                                    continue;
+                                }
+                            }
+                            KeyCode::Char('c') if h.clear_alerts() => {
+                                app::save_hidden(&hosts);
+                                app::save_read(&hosts);
+                            }
+                            _ => {}
+                        }
+                        mode = Mode::Cluster { host, sel: cluster::resolve(&hosts[host], sel) };
+                        continue;
+                    }
+                    if let Mode::Host { host, window, mut sel, node } = mode {
+                        let Some(h) = shown_mut(&mut hosts, host, node) else {
+                            mode = Mode::Cluster { host, sel: None };
+                            continue;
+                        };
                         let mut hidden_changed = false;
                         match k.code {
                             KeyCode::Esc | KeyCode::Backspace | KeyCode::Left if sel.detail => sel.detail = false,
                             KeyCode::Esc | KeyCode::Backspace | KeyCode::Left => {
-                                shared.set_detail(host, false);
-                                mode = Mode::Overview;
+                                match node {
+                                    // Back to the cluster, on this node.
+                                    Some(slot) => {
+                                        shared.set_node_detail(host, slot, false);
+                                        mode = Mode::Cluster { host, sel: Some(slot) };
+                                    }
+                                    None => {
+                                        shared.set_detail(host, false);
+                                        mode = Mode::Overview;
+                                    }
+                                }
                                 continue;
                             }
                             KeyCode::Tab => sel.cycle(h, false),
@@ -478,7 +554,7 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
                                 sel.detail = !sel.detail && sel.section != host::Section::Workloads
                             }
                             KeyCode::Char('t') => {
-                                mode = Mode::Host { host, sel, window: (window + 1) % host::WINDOWS.len() };
+                                mode = Mode::Host { host, sel, window: (window + 1) % host::WINDOWS.len(), node };
                                 continue;
                             }
                             // `x`: away with the selected run or alert; `X` every
@@ -509,7 +585,7 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
                             _ => {}
                         }
                         sel.clamp(h);
-                        mode = Mode::Host { host, window, sel };
+                        mode = Mode::Host { host, window, sel, node };
                         if hidden_changed {
                             app::save_hidden(&hosts);
                             app::save_read(&hosts);
@@ -519,8 +595,13 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
                     if k.code == KeyCode::Enter && !hosts.is_empty() {
                         // Looking closely: ask that host for command lines and
                         // its busiest processes.
+                        if hosts[selected].cluster {
+                            mode = Mode::Cluster { host: selected, sel: None };
+                            continue;
+                        }
                         shared.set_detail(selected, true);
-                        mode = Mode::Host { host: selected, window: 0, sel: host::Sel::new(&hosts[selected]) };
+                        mode =
+                            Mode::Host { host: selected, window: 0, sel: host::Sel::new(&hosts[selected]), node: None };
                         continue;
                     }
                     // Arrows move, with or without Alt (nerdmux's pane keys).
@@ -562,6 +643,7 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
             match ev {
                 Event::State(i, s) => hosts[i].set_state(s),
                 Event::Agent(i, msg) => hosts[i].apply(msg),
+                Event::Node(i, slot, msg) => hosts[i].apply_node(slot, msg),
                 Event::Updated(i, failed) => {
                     hosts[i].updating = false;
                     if let Some(why) = failed {
@@ -577,7 +659,8 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
             h.check_reachable();
             // Alerts that just happened go to the desktop too, unless the
             // user is looking at that host already.
-            let looking = dashboard_shown && matches!(mode, Mode::Host { host, .. } if host == i);
+            let looking =
+                dashboard_shown && matches!(mode, Mode::Host { host, .. } | Mode::Cluster { host, .. } if host == i);
             for a in h.fresh.drain(..) {
                 if !looking {
                     notify(&h.name, &a.message);
@@ -591,8 +674,14 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
             dirty = true;
         }
         // Lists change under the selection: runs end and re-sort, alerts arrive.
-        if let Mode::Host { host, sel, .. } = &mut mode {
-            sel.clamp(&hosts[*host]);
+        match &mut mode {
+            Mode::Host { host, sel, node, .. } => match shown_view(&hosts, *host, *node) {
+                Some(h) => sel.clamp(h),
+                // The node's job ended: back to the cluster.
+                None => mode = Mode::Cluster { host: *host, sel: None },
+            },
+            Mode::Cluster { host, sel } => *sel = cluster::resolve(&hosts[*host], *sel),
+            Mode::Overview => {}
         }
         // Countdowns on down hosts tick even when nothing arrives.
         let due = dirty && last_draw.elapsed() >= FRAME || last_draw.elapsed() > Duration::from_secs(1);
@@ -607,8 +696,14 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
                         ui::Ui { theme: &theme, hosts: &hosts, selected, scroll: &mut scroll, config_path }
                             .draw(area, f.buffer_mut())
                     }
-                    Mode::Host { host, window, sel } => {
-                        host::HostUi { theme: &theme, host: &hosts[host], sel, own_bg: theme.own_palette, window }
+                    Mode::Host { host, window, sel, node } => {
+                        if let Some(h) = shown_view(&hosts, host, node) {
+                            host::HostUi { theme: &theme, host: h, sel, own_bg: theme.own_palette, window }
+                                .draw(area, f.buffer_mut())
+                        }
+                    }
+                    Mode::Cluster { host, sel } => {
+                        cluster::ClusterUi { theme: &theme, host: &hosts[host], sel, own_bg: theme.own_palette }
                             .draw(area, f.buffer_mut())
                     }
                 }
@@ -643,11 +738,19 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
     result
 }
 
-/// The dashboard shows `host` up close, asking it for detail.
-fn show_host(mode: &mut Mode, shared: &Shared, host: usize) {
-    if !matches!(*mode, Mode::Host { host: h, .. } if h == host) {
+/// The dashboard shows `host` up close, asking it for detail; a cluster,
+/// its jobs.
+fn show_host(mode: &mut Mode, shared: &Shared, hosts: &[HostView], host: usize) {
+    if matches!(*mode, Mode::Host { host: h, .. } | Mode::Cluster { host: h, .. } if h == host) {
+        return;
+    }
+    if hosts[host].cluster {
+        *mode = Mode::Cluster { host, sel: None };
+        return;
+    }
+    {
         shared.set_detail(host, true);
-        *mode = Mode::Host { host, window: 0, sel: host::Sel::default() };
+        *mode = Mode::Host { host, window: 0, sel: host::Sel::default(), node: None };
     }
 }
 
@@ -725,7 +828,7 @@ pub fn probe(config_path: &Path, name: &str) -> anyhow::Result<()> {
     };
     let host = config.hosts[index].clone();
     let control_dir = crate::paths::private_dir(&crate::paths::runtime_dir().join("ssh"))?;
-    let shared = Arc::new(Shared::new(Agents::load()?, control_dir, 1000, config.hosts.len()));
+    let shared = Arc::new(Shared::new(Agents::load()?, control_dir, 1000, config.alerts, config.hosts.len()));
     shared.set_detail(index, true);
     let (tx, rx) = mpsc::channel();
     conn::spawn(index, host.clone(), shared.clone(), tx);
@@ -733,6 +836,9 @@ pub fn probe(config_path: &Path, name: &str) -> anyhow::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(90);
     let mut samples = 0;
     let probe_samples = 36;
+    // A cluster's relay sends no samples of its own: three looks at the
+    // queue, with whatever its nodes said meanwhile, are enough.
+    let mut looks = 0;
     let result = loop {
         let Ok(ev) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
             break Err(anyhow::anyhow!("no answer within a minute"));
@@ -741,6 +847,12 @@ pub fn probe(config_path: &Path, name: &str) -> anyhow::Result<()> {
             Event::State(_, State::Down(why, _)) => break Err(anyhow::anyhow!("{why}")),
             Event::State(_, s) => println!("{s:?}"),
             Event::Updated(..) => {}
+            Event::Node(_, slot, msg) => {
+                if let AgentMsg::Inventory(inv) = &msg {
+                    println!("node agent {slot}: {} · {} GPUs", inv.hostname, inv.gpus.len());
+                }
+                view.apply_node(slot, msg);
+            }
             Event::Agent(_, msg) => {
                 match &msg {
                     AgentMsg::Hello(h) => println!(
@@ -756,6 +868,14 @@ pub fn probe(config_path: &Path, name: &str) -> anyhow::Result<()> {
                          `nerdfleet resident enable` updates it"
                     ),
                     AgentMsg::Inventory(_) | AgentMsg::Workloads(_) | AgentMsg::History(_) | AgentMsg::Runs(_) => {}
+                    AgentMsg::Jobs(jobs) => {
+                        looks += 1;
+                        for j in jobs {
+                            println!("job {} {} {} {}", j.id, j.name, j.state, ui::job_detail(j));
+                        }
+                    }
+                    AgentMsg::Node(n) => println!("node agent {} on {} for job {}", n.slot, n.node, n.job),
+                    AgentMsg::NodeGone(slot) => println!("node agent {slot} ended"),
                     AgentMsg::Alerts(a) => {
                         for a in a {
                             println!("alert {}", a.message);
@@ -766,7 +886,7 @@ pub fn probe(config_path: &Path, name: &str) -> anyhow::Result<()> {
                 view.apply(msg);
                 // Long enough for per-process rates, and for a busy CPU job to
                 // have lasted the 30 seconds that make it a workload.
-                if samples == probe_samples {
+                if samples == probe_samples || looks == 3 {
                     break Ok(());
                 }
             }
@@ -864,7 +984,7 @@ mod tests {
     use ratatui::layout::Rect;
 
     fn host(name: &str, gpus: Vec<(GpuInfo, Gpu)>, state: State) -> HostView {
-        let mut v = HostView::new(&Host { name: name.into(), access: Access::Local });
+        let mut v = HostView::new(&Host { name: name.into(), access: Access::Local, slurm: false });
         v.apply(AgentMsg::Inventory(Inventory {
             hostname: name.into(),
             os: "Ubuntu 26.04.1 LTS".into(),

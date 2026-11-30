@@ -4,11 +4,13 @@ use crate::config::Host;
 use crate::conn::State;
 use crate::history::{self, History};
 use crate::model::{
-    older, AgentMsg, Alert, AlertKind, Inventory, QueueInfo, RunInfo, RunStatus, Runs, Sample, Workloads,
+    older, AgentMsg, Alert, AlertKind, Inventory, Job, NodeInfo, QueueInfo, RunInfo, RunStatus, Runs, Sample, Workloads,
 };
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Node agents a cluster's view keeps, whatever its relay says.
+const NODES: usize = 64;
 /// Agent problems kept per host.
 const PROBLEMS: usize = 4;
 /// Alerts kept per host, newest last.
@@ -57,8 +59,23 @@ pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+/// A node of a cluster job, as its agent (started by the relay) reports
+/// it: a host view of its own.
+pub struct NodeView {
+    pub info: NodeInfo,
+    pub view: HostView,
+}
+
 pub struct HostView {
     pub name: String,
+    /// A Slurm cluster's login node, whose agent relays.
+    pub cluster: bool,
+    /// A node of a cluster's job, seen through the relay.
+    pub in_cluster: bool,
+    /// A cluster's jobs, from its relay; empty for ordinary hosts.
+    pub jobs: Vec<Job>,
+    /// The nodes the relay has agents on, by slot.
+    pub nodes: Vec<NodeView>,
     pub state: State,
     pub inventory: Option<Inventory>,
     pub sample: Option<Sample>,
@@ -97,8 +114,16 @@ pub struct HostView {
 
 impl HostView {
     pub fn new(host: &Host) -> HostView {
+        HostView { cluster: host.slurm, ..HostView::named(&host.name) }
+    }
+
+    pub fn named(name: &str) -> HostView {
         HostView {
-            name: host.name.clone(),
+            name: name.to_string(),
+            cluster: false,
+            in_cluster: false,
+            jobs: Vec::new(),
+            nodes: Vec::new(),
             state: State::Connecting,
             inventory: None,
             sample: None,
@@ -151,6 +176,22 @@ impl HostView {
                 }
             }
             AgentMsg::Runs(r) => self.runs = r,
+            AgentMsg::Jobs(mut j) => {
+                // Running first, in squeue's order otherwise.
+                j.sort_by_key(|j| !j.running());
+                self.jobs = j;
+            }
+            AgentMsg::Node(info) => {
+                self.nodes.retain(|n| n.info.slot != info.slot);
+                if self.nodes.len() < NODES {
+                    let mut view = HostView::named(&format!("{} › {} · job {}", self.name, info.node, info.job));
+                    view.set_state(State::Live);
+                    view.in_cluster = true;
+                    self.nodes.push(NodeView { info, view });
+                    self.nodes.sort_by(|a, b| (&a.info.job, &a.info.node).cmp(&(&b.info.job, &b.info.node)));
+                }
+            }
+            AgentMsg::NodeGone(slot) => self.nodes.retain(|n| n.info.slot != slot),
             // The decoder already refused histories that do not fit.
             AgentMsg::History(h) => self.history = h,
             AgentMsg::Alerts(list) => {
@@ -166,6 +207,28 @@ impl HostView {
                     self.problems.push(e);
                 }
             }
+        }
+    }
+
+    /// A message from the agent on a cluster node, by its slot. Its alerts
+    /// are the cluster's too, named by node and job, so they show on the
+    /// cluster's card and as notifications.
+    pub fn apply_node(&mut self, slot: u16, msg: AgentMsg) {
+        let Some(node) = self.nodes.iter_mut().find(|n| n.info.slot == slot) else { return };
+        let alerts = match &msg {
+            AgentMsg::Alerts(list) => list
+                .iter()
+                .map(|a| Alert {
+                    subject: format!("{} · {}", node.info.node, a.subject),
+                    message: format!("{} (job {}): {}", node.info.node, node.info.job, a.message),
+                    ..a.clone()
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        node.view.apply(msg);
+        for a in alerts {
+            self.add_alert(a);
         }
     }
 
@@ -453,7 +516,7 @@ mod tests {
     use crate::viewer::host::{Section, Sel};
 
     fn view() -> HostView {
-        HostView::new(&Host { name: "host-a".into(), access: Access::Local })
+        HostView::new(&Host { name: "host-a".into(), access: Access::Local, slurm: false })
     }
 
     fn alert(id: u64) -> Alert {
@@ -541,7 +604,8 @@ mod tests {
         hosts[0].hidden.push(("k1".into(), 9));
         hosts[0].hidden.push(("bad\tkey".into(), 9));
         let text = hidden_text(&hosts);
-        let mut back = vec![view(), HostView::new(&Host { name: "host-b".into(), access: Access::Local })];
+        let mut back =
+            vec![view(), HostView::new(&Host { name: "host-b".into(), access: Access::Local, slurm: false })];
         apply_hidden(&mut back, &text);
         apply_hidden(&mut back, "garbage\nhidden\t1\n\tx\tyz\n");
         assert_eq!(back[0].cleared_up_to, 42);

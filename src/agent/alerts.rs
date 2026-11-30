@@ -3,28 +3,16 @@
 //!
 //! Every alert fires once, then re-arms only when its condition has clearly
 //! gone (below a lower level, or after a quiet spell), so a value hovering
-//! at a threshold does not raise one alert after another. The thresholds
-//! are fixed for now; the config that tunes them lives on the viewer's
-//! machine, and reaching a resident agent with it is later work.
+//! at a threshold does not raise one alert after another. Thresholds default
+//! to sensible values and can be tuned via `[alerts]` in `config.toml`.
 
-use crate::model::{Alert, AlertKind, Inventory, Kind, Sample, Workload};
+use crate::model::{Alert, AlertKind, AlertThresholds, Inventory, Kind, Sample, Workload};
 use std::collections::{HashMap, VecDeque};
 
-/// How long a training run's GPUs may idle before it counts as stalled.
-const STALL_S: u32 = 10 * 60;
 /// A workload must have lived this long for its end to be news.
 const ENDED_MIN_LIFE_MS: u64 = 2 * 60 * 1000;
 /// A server's port must have been up, and then gone, this long.
 const LISTEN_MS: u64 = 30 * 1000;
-const DISK_FULL: f32 = 90.0;
-const DISK_REARM: f32 = 85.0;
-/// Thermal or hardware slowdown this long.
-const THROTTLE_MS: u64 = 5 * 60 * 1000;
-/// GPU memory this full, this long. PyTorch's caching allocator and vLLM's
-/// preallocation keep 90% or more on purpose, so the bar is high.
-const GPU_MEM_FULL: f32 = 95.0;
-const GPU_MEM_REARM: f32 = 90.0;
-const GPU_MEM_MS: u64 = 2 * 60 * 1000;
 /// Alerts kept, newest last.
 pub const LOG: usize = 200;
 
@@ -44,6 +32,7 @@ struct Seen {
 #[derive(Default)]
 pub struct Engine {
     pub log: VecDeque<Alert>,
+    thresholds: AlertThresholds,
     seq: u64,
     workloads: HashMap<u32, Seen>,
     disk_fired: Vec<bool>,
@@ -56,7 +45,7 @@ pub struct Engine {
     oom: Option<u64>,
 }
 
-fn span(ms: u64) -> String {
+pub fn span(ms: u64) -> String {
     let s = ms / 1000;
     match s {
         0..60 => format!("{s}s"),
@@ -70,6 +59,14 @@ impl Engine {
     /// Starts from a saved log, so ids keep growing across restarts.
     pub fn with_log(log: Vec<Alert>) -> Engine {
         Engine { log: log.into_iter().rev().take(LOG).rev().collect(), ..Default::default() }
+    }
+
+    pub fn set_thresholds(&mut self, thresholds: AlertThresholds) {
+        self.thresholds = thresholds.clamped();
+    }
+
+    pub fn thresholds(&self) -> AlertThresholds {
+        self.thresholds
     }
 
     fn raise(&mut self, time_ms: u64, kind: AlertKind, subject: &str, message: String, out: &mut Vec<Alert>) {
@@ -97,10 +94,12 @@ impl Engine {
     pub fn sample(&mut self, inv: &Inventory, s: &Sample) -> Vec<Alert> {
         let mut out = Vec::new();
         let t = s.time_ms;
+        let disk_full = self.thresholds.disk_full_pct as f32;
+        let disk_rearm = self.thresholds.disk_full_pct.saturating_sub(5) as f32;
         self.disk_fired.resize(s.disks.len(), false);
         for (i, (mount, d)) in inv.mounts.iter().zip(&s.disks).enumerate() {
             let pct = d.used as f32 * 100.0 / d.total.max(1) as f32;
-            if pct >= DISK_FULL && !self.disk_fired[i] {
+            if pct >= disk_full && !self.disk_fired[i] {
                 self.disk_fired[i] = true;
                 let free = d.total.saturating_sub(d.used) as f64 / (1u64 << 30) as f64;
                 self.raise(
@@ -110,10 +109,13 @@ impl Engine {
                     format!("{mount} is {pct:.0}% full, {free:.1} GiB left"),
                     &mut out,
                 );
-            } else if pct < DISK_REARM {
+            } else if pct < disk_rearm {
                 self.disk_fired[i] = false;
             }
         }
+        let gpu_mem_full = self.thresholds.gpu_mem_full_pct as f32;
+        let gpu_mem_rearm = self.thresholds.gpu_mem_full_pct.saturating_sub(5) as f32;
+        let gpu_mem_ms = self.thresholds.gpu_mem_s as u64 * 1000;
         self.gpu_mem.resize(s.gpus.len(), (None, false));
         for (i, (g, info)) in s.gpus.iter().zip(&inv.gpus).enumerate() {
             // On unified memory the working set is in shared memory.
@@ -122,9 +124,9 @@ impl Engine {
             let (Some(used), Some(total)) = (used, total.filter(|t| *t > 0)) else { continue };
             let pct = used as f32 * 100.0 / total as f32;
             let (since, fired) = &mut self.gpu_mem[i];
-            if pct >= GPU_MEM_FULL {
+            if pct >= gpu_mem_full {
                 let start = *since.get_or_insert(t);
-                if !*fired && t.saturating_sub(start) >= GPU_MEM_MS {
+                if !*fired && t.saturating_sub(start) >= gpu_mem_ms {
                     *fired = true;
                     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
                     let msg = format!(
@@ -138,17 +140,18 @@ impl Engine {
                 }
             } else {
                 *since = None;
-                if pct < GPU_MEM_REARM {
+                if pct < gpu_mem_rearm {
                     *fired = false;
                 }
             }
         }
+        let throttle_ms = self.thresholds.throttle_s as u64 * 1000;
         self.throttle.resize(s.gpus.len(), (None, false));
         for (i, g) in s.gpus.iter().enumerate() {
             let (since, fired) = &mut self.throttle[i];
             if g.throttled == Some(true) {
                 let start = *since.get_or_insert(t);
-                if !*fired && t.saturating_sub(start) >= THROTTLE_MS {
+                if !*fired && t.saturating_sub(start) >= throttle_ms {
                     *fired = true;
                     let temp = g.temp_c.map_or(String::new(), |c| format!(" at {c:.0}°C"));
                     let name = inv.gpus.get(i).map_or("GPU", |g| g.vendor.label());
@@ -223,7 +226,7 @@ impl Engine {
             seen.kind = w.kind;
             seen.model.clone_from(&w.model);
             if w.kind == Kind::Training {
-                if w.gpu_idle_s >= STALL_S && !seen.stalled {
+                if w.gpu_idle_s >= self.thresholds.stall_s && !seen.stalled {
                     seen.stalled = true;
                     let msg = format!(
                         "{}: GPUs idle for {} while its {} processes run; possibly stalled",
@@ -351,6 +354,18 @@ mod tests {
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].kind, AlertKind::StoppedListening);
         assert!(e.workloads(90_000, &[server()], NO_PORTS, EXITED, None).is_empty(), "once");
+    }
+
+    #[test]
+    fn custom_thresholds_override_defaults() {
+        let inv = Inventory { mounts: vec!["/".into()], ..Default::default() };
+        let mut e = Engine::default();
+        e.set_thresholds(AlertThresholds { disk_full_pct: 75, ..Default::default() });
+        let s =
+            Sample { time_ms: 1000, disks: vec![crate::model::Disk { used: 76, total: 100 }], ..Default::default() };
+        let raised = e.sample(&inv, &s);
+        assert_eq!(raised.len(), 1);
+        assert_eq!(raised[0].kind, AlertKind::DiskFull);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! Linux only until the macOS agent samples anything (phase 6).
 #![cfg(target_os = "linux")]
 
-use nerdfleet::model::{AgentMsg, Frame, ViewerMsg};
+use nerdfleet::model::{AgentMsg, AlertThresholds, Frame, ViewerMsg};
 use nerdfleet::proto::{read_frame, write_frame, PROTOCOL_VERSION};
 use std::process::{Command, Stdio};
 
@@ -44,6 +44,14 @@ fn agent_says_hello_then_describes_and_measures_the_host() {
     let mut stdin = child.stdin.take().unwrap();
     write_frame(&mut stdin, &Frame { route: vec![], msg: ViewerMsg::Subscribe { interval_ms: 250, detail: true } })
         .unwrap();
+    write_frame(
+        &mut stdin,
+        &Frame {
+            route: vec![],
+            msg: ViewerMsg::Configure(AlertThresholds { disk_full_pct: 80, ..Default::default() }),
+        },
+    )
+    .unwrap();
     let mut stdout = child.stdout.take().unwrap();
     let mut next = || read_frame::<_, Frame<AgentMsg>>(&mut stdout).unwrap().unwrap().msg;
 
@@ -64,6 +72,7 @@ fn agent_says_hello_then_describes_and_measures_the_host() {
             }
             AgentMsg::Hello(_) => panic!("second hello"),
             AgentMsg::History(_) | AgentMsg::Alerts(_) | AgentMsg::OldResident(_) | AgentMsg::Runs(_) => {}
+            AgentMsg::Jobs(_) | AgentMsg::Node(_) | AgentMsg::NodeGone(_) => panic!("a host is not a relay"),
         }
     }
     let inventory = inventory.expect("no inventory before samples");

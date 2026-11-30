@@ -4,7 +4,7 @@
 //! Linux only, like resident mode (systemd) itself for now.
 #![cfg(target_os = "linux")]
 
-use nerdfleet::model::{AgentMsg, Frame, ViewerMsg};
+use nerdfleet::model::{AgentMsg, AlertThresholds, Frame, ViewerMsg};
 use nerdfleet::proto::{read_frame, write_frame, PROTOCOL_VERSION};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
@@ -56,6 +56,14 @@ fn a_viewer_attaches_to_the_resident_agent_and_its_state_is_saved() {
     let mut stdin = viewer.stdin.take().unwrap();
     write_frame(&mut stdin, &Frame { route: vec![], msg: ViewerMsg::Subscribe { interval_ms: 1000, detail: true } })
         .unwrap();
+    write_frame(
+        &mut stdin,
+        &Frame {
+            route: vec![],
+            msg: ViewerMsg::Configure(AlertThresholds { disk_full_pct: 80, stall_s: 120, ..Default::default() }),
+        },
+    )
+    .unwrap();
     let mut out = viewer.stdout.take().unwrap();
     let mut next = || read_frame::<_, Frame<AgentMsg>>(&mut out).unwrap().unwrap().msg;
     let AgentMsg::Hello(h) = next() else { panic!("no hello") };
