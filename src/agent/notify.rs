@@ -185,8 +185,20 @@ pub fn hook_env(n: &Notice, host: &Origin) -> Vec<(&'static str, String)> {
 /// Runs `hook` for one notice, killing it after `timeout`. Its output goes
 /// where ours does: the journal, under the notifier's unit.
 fn run_hook(hook: &Path, n: &Notice, host: &Origin, timeout: Duration) -> anyhow::Result<()> {
-    let mut child =
-        Command::new(hook).envs(hook_env(n, host)).current_dir(crate::paths::home()).stdin(Stdio::null()).spawn()?;
+    let spawn =
+        || Command::new(hook).envs(hook_env(n, host)).current_dir(crate::paths::home()).stdin(Stdio::null()).spawn();
+    // "Text file busy": the hook was just written, and a process forked
+    // elsewhere in the meantime still holds it open for a moment.
+    let mut tries = 0;
+    let mut child = loop {
+        match spawn() {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            r => break r?,
+        }
+    };
     let until = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait()? {

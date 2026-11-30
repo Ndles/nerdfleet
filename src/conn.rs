@@ -3,7 +3,7 @@
 //! goes away: `TRIES` times, then not until the user asks.
 
 use crate::config::{Access, Host};
-use crate::model::{AgentMsg, Frame, ViewerMsg};
+use crate::model::{AgentMsg, AlertThresholds, Frame, ViewerMsg};
 use crate::proto::{read_frame, write_frame, PROTOCOL_VERSION};
 use crate::remote::{self, Agents, NeedsUser, Ssh};
 use std::io::Read;
@@ -40,6 +40,8 @@ pub enum Retry {
 pub enum Event {
     State(usize, State),
     Agent(usize, AgentMsg),
+    /// From the agent a cluster's relay runs on a node, by its slot.
+    Node(usize, u16, AgentMsg),
     /// Updating the resident agent ended, with what went wrong if anything.
     Updated(usize, Option<String>),
 }
@@ -49,6 +51,7 @@ pub struct Shared {
     pub agents: Agents,
     pub control_dir: PathBuf,
     pub interval_ms: u32,
+    pub alerts: AlertThresholds,
     pub stop: AtomicBool,
     /// The running `ssh` or local agent of each host, to end on quit.
     pub children: Mutex<Vec<Option<u32>>>,
@@ -62,11 +65,18 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(agents: Agents, control_dir: PathBuf, interval_ms: u32, hosts: usize) -> Shared {
+    pub fn new(
+        agents: Agents,
+        control_dir: PathBuf,
+        interval_ms: u32,
+        alerts: AlertThresholds,
+        hosts: usize,
+    ) -> Shared {
         Shared {
             agents,
             control_dir,
             interval_ms,
+            alerts,
             stop: AtomicBool::new(false),
             children: Mutex::new(vec![None; hosts]),
             detail: (0..hosts).map(|_| AtomicBool::new(false)).collect(),
@@ -105,6 +115,15 @@ impl Shared {
         }
     }
 
+    /// Asks the agent on a cluster node, by its slot, for detail, or to
+    /// stop sending it.
+    pub fn set_node_detail(&self, index: usize, slot: u16, on: bool) {
+        if let Some(w) = self.writers[index].lock().unwrap().as_mut() {
+            let msg = ViewerMsg::Subscribe { interval_ms: self.interval_ms, detail: on };
+            let _ = write_frame(w, &Frame { route: vec![slot], msg });
+        }
+    }
+
     /// Ends every connection. Remote agents see their stdin close and exit.
     pub fn shutdown(&self, hosts: &[Host]) {
         self.stop.store(true, Ordering::SeqCst);
@@ -112,13 +131,18 @@ impl Shared {
             // SAFETY: signalling a child we started; at worst it is gone.
             unsafe { libc::kill(*pid as i32, libc::SIGTERM) };
         }
-        for h in hosts {
-            if let Access::Ssh(alias) = &h.access {
-                if let Ok(ssh) = Ssh::new(alias, &self.control_dir) {
-                    ssh.close();
+        std::thread::scope(|s| {
+            for h in hosts {
+                if let Access::Ssh(alias) = &h.access {
+                    let control_dir = &self.control_dir;
+                    s.spawn(move || {
+                        if let Ok(ssh) = Ssh::new(alias, control_dir) {
+                            ssh.close();
+                        }
+                    });
                 }
             }
-        }
+        });
     }
 }
 
@@ -226,13 +250,14 @@ fn session(index: usize, host: &Host, shared: &Shared, tx: &Sender<Event>) -> an
             let ssh = Ssh::new(alias, &shared.control_dir)?;
             let target = ssh.probe()?;
             let agent = shared.agents.for_target(&target)?;
-            if let Ended::Done(r) = talk(index, ssh.run(agent), alias, &target, shared, tx) {
+            let run = |ssh: &Ssh| if host.slurm { ssh.run_relay(agent) } else { ssh.run(agent) };
+            if let Ended::Done(r) = talk(index, run(&ssh), alias, &target, shared, tx) {
                 return r;
             }
             let _ = tx.send(Event::State(index, State::Deploying));
             ssh.upload(agent)?;
             let _ = tx.send(Event::State(index, State::Connecting));
-            match talk(index, ssh.run(agent), alias, &target, shared, tx) {
+            match talk(index, run(&ssh), alias, &target, shared, tx) {
                 Ended::NeedsAgent => Err(NeedsUser("the agent was copied but would not start".into()).into()),
                 Ended::Done(r) => r,
             }
@@ -275,14 +300,25 @@ fn talk(index: usize, mut cmd: Command, alias: &str, target: &str, shared: &Shar
                 if let Err(e) = write_frame(&mut w, &shared.subscribe(index)) {
                     break Err(e.into());
                 }
+                if let Err(e) =
+                    write_frame(&mut w, &Frame { route: Vec::new(), msg: ViewerMsg::Configure(shared.alerts) })
+                {
+                    break Err(e.into());
+                }
                 *shared.writers[index].lock().unwrap() = Some(w);
                 let _ = tx.send(Event::State(index, State::Live));
                 // The viewer wants to know, too: whether it is resident.
                 let _ = tx.send(Event::Agent(index, AgentMsg::Hello(h)));
             }
             Ok(Some(_)) if !greeted => break Err(anyhow::anyhow!("the agent did not say hello")),
-            // Relayed frames (clusters) are not used yet.
-            Ok(Some(Frame { route, .. })) if !route.is_empty() => {}
+            // From a cluster node, through the relay: one hop.
+            Ok(Some(Frame { route, msg })) if !route.is_empty() => {
+                if let [slot] = route[..] {
+                    if tx.send(Event::Node(index, slot, msg)).is_err() {
+                        break Ok(());
+                    }
+                }
+            }
             Ok(Some(Frame { msg, .. })) => {
                 if tx.send(Event::Agent(index, msg)).is_err() {
                     break Ok(());

@@ -190,6 +190,36 @@ leaves each alert in an outbox, and a second user service (`nerdfleet-notify`) r
 20 seconds. A host that goes down cannot report that itself, so "host unreachable" still shows only in nerdfleet.
 Resident agents enabled before 0.2.6 get the hook's service when you run `enable` again or press `u`.
 
+## Slurm clusters
+
+A cluster is one entry, by its login node:
+
+```toml
+[[host]]
+name = "cluster"
+ssh = "login-node"     # an alias from ~/.ssh/config, like any host
+slurm = true
+```
+
+Its card lists your jobs, running and waiting, and under each running job the load of its nodes: CPU, memory and GPUs.
+`Enter` opens the cluster: every job, each node with its load, and the cluster's alerts. `Enter` on a node shows it as
+any host is shown, with its graphs, GPUs and workloads. Alerts come from the nodes (a stalled run, GPU memory full) and
+from the queue: when a job ends, `sacct` says how (completed, failed with its exit code, out of memory, hit its time
+limit, cancelled).
+
+The agent on the login node reads the queue every 10 seconds with `squeue`, and starts an agent on each node of your
+running jobs with `srun --overlap`, inside the job: no SSH to the nodes, which many clusters refuse, and the agent sees
+the job's own GPUs. Up to 16 nodes are watched at once, the first nodes of each job first. It needs:
+
+- **Slurm 20.11 or newer**, for `srun --overlap`.
+- **A home directory shared** by the login node and the nodes, as most clusters have: the agents live there.
+- **Nodes of the login node's architecture**: an ARM node behind an x86 login node is not watched yet, and says so.
+
+Things worth knowing: each watched node shows in `sacct` as a step named `nerdfleet` of your job. Cluster alerts,
+job endings included, show while nerdfleet runs; the alert hook is for resident agents, which clusters do not have, as
+the login node is shared. `s` opens a terminal on the login node, also from a node's view. Not part of this yet: the
+whole cluster's nodes (`sinfo`).
+
 ## How it reaches hosts
 
 - **Your own SSH setup.** nerdfleet runs the system `ssh` with the host's alias, so the address, user, key, jump hosts
@@ -219,7 +249,7 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 ## Status
 
 Working: live hosts and what they run, the host view with 24 hours of history, resident agents with alerts, and
-terminals. Next: Slurm clusters (relay, job steps, a cluster view), and Macs as hosts. The macOS viewer is built and released but not yet tried on a Mac.
+terminals, and Slurm clusters: your jobs and the nodes they run on. Next: Macs as hosts. The macOS viewer is built and released but not yet tried on a Mac.
 
 ## License
 

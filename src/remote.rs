@@ -42,6 +42,15 @@ const UPLOAD: &str = "t=\"$(mktemp \"$d/.upload.XXXXXX\")\" || exit 99; cat > \"
     k=\"$(grep -o \"agent-[A-Za-z0-9._-]*\" \"$g/systemd/user/nerdfleet-agent.service\" 2>/dev/null | head -n 1)\"; \
     for o in \"$d\"/agent-*; do b=\"${o##*/}\"; test \"$b\" = \"$1\" || test \"$b\" = \"$k\" || rm -f \"$o\"; done";
 
+/// The run script, for the relay on a cluster's login node, which runs it
+/// on the nodes.
+#[cfg(target_os = "linux")]
+pub(crate) const RUN_SCRIPT: &str = RUN;
+
+/// Runs agent `$1` if its SHA-256 is `$2`, as a cluster's relay.
+const RUN_RELAY: &str = "f=\"$d/$1\"; test -f \"$f\" || exit 97; \
+    h=\"$(sha256sum \"$f\" | cut -c1-64)\"; test \"$h\" = \"$2\" || exit 98; exec \"$f\" agent --relay \"$1\" \"$2\"";
+
 /// The upload script, for callers outside this module.
 pub(crate) const UPLOAD_SCRIPT: &str = UPLOAD;
 
@@ -256,6 +265,11 @@ impl Ssh {
         self.script(RUN, &[&agent.name, &agent.hash])
     }
 
+    /// Starts the agent as a cluster's relay (see `agent::relay`).
+    pub fn run_relay(&self, agent: &AgentBuild) -> Command {
+        self.script(RUN_RELAY, &[&agent.name, &agent.hash])
+    }
+
     /// Closes this host's control master, if one is running.
     pub fn close(&self) {
         let _ = self
@@ -385,6 +399,7 @@ mod tests {
             PREPARE,
             PROBE,
             RUN,
+            RUN_RELAY,
             UPLOAD,
             crate::resident_ctl::VERIFY,
             crate::resident_ctl::ENABLE,
@@ -428,6 +443,8 @@ mod tests {
         assert!(sh(UPLOAD, &["agent-x", &hash], body).status.success());
         let out = sh(RUN, &["agent-x", &hash], b"");
         assert_eq!(String::from_utf8_lossy(&out.stdout), "agent agent --stdio\n");
+        let out = sh(RUN_RELAY, &["agent-x", &hash], b"");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("agent agent --relay agent-x {hash}\n"));
         assert_eq!(sh(RUN, &["agent-x", "0000"], b"").status.code(), Some(EXIT_MISMATCH));
         // A new build replaces older ones, except the one a resident's unit
         // runs: it must still be there when the service next starts.
