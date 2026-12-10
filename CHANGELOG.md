@@ -21,12 +21,12 @@ All notable changes to `nerdfleet` are documented in this file.
 ## [0.2.5]
 
 ### Changed
-- Release carrying the `nerdtui` → `nerdscope` rename (fixing `cargo fmt` that blocked `0.2.4`).
+- Maintenance release fixing formatting.
 
 ## [0.2.4]
 
 ### Changed
-- Updated run viewer integration from `nerdtui` to `nerdscope`.
+- Updated external run viewer integration.
 
 ## [0.2.3]
 

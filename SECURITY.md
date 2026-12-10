@@ -7,8 +7,11 @@ more than in most terminal tools. If you find one, please report it privately ra
 
 Use **Report a vulnerability** on the repository's
 [Security tab](https://github.com/Ndles/nerdfleet/security/advisories/new). Say what you found, how to reproduce it,
-and what an attacker would gain. You will get an answer within a week; a fix goes into the next release, and the
-advisory is published with it, crediting you unless you would rather not.
+and what an attacker would gain.
+
+This is an independent, unpaid open-source project maintained on a best-effort basis, so there is no guaranteed
+response time, fix timeline, or SLA. When a report is confirmed and a fix is released, the advisory is published with
+it, crediting you unless you would rather not.
 
 ## What is in scope
 
