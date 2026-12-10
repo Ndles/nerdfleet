@@ -6,7 +6,7 @@
 </picture>
 </p>
 
-<p align="center">Linux · macOS viewer (untested) · <a href="LICENSE">MIT license</a></p>
+<p align="center">Linux · macOS viewer (untested) · <a href="LICENSE">MIT license</a> · Part of <a href="https://ndles.github.io/">NerdTOOLS</a></p>
 
 ![nerdfleet: a fleet at a glance, a host's graphs and workloads, a terminal beside them, and an alert for a stalled run](docs/demo/nerdfleet.gif)
 
@@ -105,7 +105,6 @@ nerdfleet probe gpu-box   # connect to one host and print what it reports
 | move the keys between dashboard and terminal | `Ctrl+]`                     |
 | try a host that went away again             | `r`                           |
 | update a resident agent older than nerdfleet | `u`                          |
-| watch the host's training run in nerdscope  | `n`                           |
 | quit                                        | `q`                           |
 
 Each card lists what the host is doing: model servers (`INFR`), GPU jobs (`TRAIN`) and jobs keeping the CPUs busy
@@ -115,18 +114,12 @@ host), and the busiest processes.
 
 ## Training runs
 
-A training run that writes a [run card](docs/runcards.md), as nerdtrain's do, shows on its host's card as a `RUN`
+A training run that writes a [run card](docs/runcards.md) shows on its host's card as a `RUN`
 line: its name, step of steps, training and eval loss, and the time left at its recent pace. A queue of runs (an
 experiment, say) shows as a `QUEUE` line with how many of its jobs are done and what it is doing now. The host view
 lists them all, with each run's loss curve so far, its pace, and where it lives. Their news comes as alerts: a
 non-finite loss, a run that stops making steps while its process lives, one that finishes or fails, and one whose
 process is gone before its last step.
-
-`n` opens [nerdscope](https://github.com/Ndles/nerdscope) on the run, in the host's terminal: in a window of its nerdmux
-named after the run, so it keeps running when you put the terminal away and the next `n` comes back to it. nerdscope
-runs on the host and reads the run's files there; the host needs nerdscope installed (`nerdscope --install`). In the
-host view `n` picks the selected run, or with the workloads selected the selected workload's run, marked `▶`;
-elsewhere, the run that is training.
 
 In the host view, `Tab` moves the keys between the runs, the workloads and the alerts, and `↑` `↓` select within
 them. `Enter` opens the selected run in full: its steps, when it started and ended and how long it took, its pace,
@@ -238,7 +231,7 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 
 ## Things worth knowing
 
-- **The look** comes from `~/.config/nerd-theme.toml`, the theme the Nërd tools share, and follows it while nerdfleet
+- **The look** comes from `~/.config/nerd-theme.toml`, the theme the Nerd tools share, and follows it while nerdfleet
   runs; see [nerdmux](https://github.com/Ndles/nerdmux#configuration) for what it can set.
 - **Inside nerdmux.** When nerdfleet itself runs in nerdmux, that nerdmux keeps its own keys (`Alt+Space`,
   `Alt+arrows`), so press its leader twice to reach a host's nerdmux. On the machine nerdfleet runs on, the terminal is
@@ -253,4 +246,9 @@ terminals, and Slurm clusters: your jobs and the nodes they run on. Next: Macs a
 
 ## License
 
-[MIT](LICENSE).
+[MIT](LICENSE) © 2026 Pavel Kuksa.
+
+nerdfleet is an independent personal open-source project maintained on a best-effort basis, with no warranty, support
+commitment, or SLA. It runs an agent over your SSH setup and has not undergone a formal third-party security audit;
+review the code, understand the trust boundaries, and use it at your own risk. As stated in the [MIT License](LICENSE),
+the software is provided "as is", without liability for damages, downtime, or data loss.
