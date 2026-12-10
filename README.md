@@ -6,7 +6,7 @@
 </picture>
 </p>
 
-<p align="center">Linux · macOS viewer (untested) · <a href="LICENSE">MIT license</a> · Part of <a href="https://ndles.github.io/">NërdTOOLS</a></p>
+<p align="center">Linux · macOS viewer (untested) · <a href="LICENSE">MIT license</a> · Part of <a href="https://ndles.github.io/">NerdTOOLS</a></p>
 
 ![nerdfleet: a fleet at a glance, a host's graphs and workloads, a terminal beside them, and an alert for a stalled run](docs/demo/nerdfleet.gif)
 
@@ -231,7 +231,7 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 
 ## Things worth knowing
 
-- **The look** comes from `~/.config/nerd-theme.toml`, the theme the Nërd tools share, and follows it while nerdfleet
+- **The look** comes from `~/.config/nerd-theme.toml`, the theme the Nerd tools share, and follows it while nerdfleet
   runs; see [nerdmux](https://github.com/Ndles/nerdmux#configuration) for what it can set.
 - **Inside nerdmux.** When nerdfleet itself runs in nerdmux, that nerdmux keeps its own keys (`Alt+Space`,
   `Alt+arrows`), so press its leader twice to reach a host's nerdmux. On the machine nerdfleet runs on, the terminal is
